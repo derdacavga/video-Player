@@ -50,13 +50,13 @@ def get_video_dimensions(input_path: Path, script_dir: Path, ffmpeg_exe: str) ->
     return int(match.group(1)), int(match.group(2))
 
 
-def calc_scaled_height(src_w: int, src_h: int, fixed_w: int) -> int: 
+def calc_scaled_height(src_w: int, src_h: int, fixed_w: int) -> int:
     scaled_h = round((src_h * fixed_w) / src_w)
     scaled_h = max(16, (scaled_h // 16) * 16)
     return scaled_h
 
 
-def resolve_input_video(script_dir: Path, explicit_input: str | None) -> Path:
+def resolve_input_videos(script_dir: Path, explicit_input: str | None) -> list[Path]:
     if explicit_input:
         candidate = Path(explicit_input)
         if not candidate.is_absolute():
@@ -64,21 +64,15 @@ def resolve_input_video(script_dir: Path, explicit_input: str | None) -> Path:
             candidate = script_rel if script_rel.exists() else Path.cwd() / candidate
         if not candidate.is_file():
             raise FileNotFoundError(f"Input file not found: {candidate}")
-        return candidate.resolve()
+        return [candidate.resolve()]
 
     mp4_files = sorted(
-        [p for p in script_dir.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"],
+        [p.resolve() for p in script_dir.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"],
         key=lambda p: p.name.lower(),
     )
     if not mp4_files:
-        raise FileNotFoundError(f"No .mp4 file found in script folder: {script_dir}")
-    if len(mp4_files) > 1:
-        for idx, file_path in enumerate(mp4_files, start=1):
-            print(f"  [{idx}] {file_path.name}")
-        choice = input(f"Select file [1-{len(mp4_files)}] (default 1): ").strip()
-        if choice.isdigit() and 1 <= int(choice) <= len(mp4_files):
-            return mp4_files[int(choice) - 1].resolve()
-    return mp4_files[0].resolve()
+        raise FileNotFoundError(f"No .mp4 files found in script folder: {script_dir}")
+    return mp4_files
 
 
 def convert_media(
@@ -101,7 +95,7 @@ def convert_media(
     with tempfile.TemporaryDirectory() as tmpdir:
         frame_pattern = os.path.join(tmpdir, "frame_%06d.jpg")
         tmp_pcm = os.path.join(tmpdir, "audio.pcm")
- 
+
         video_cmd = [
             ffmpeg_exe, "-y", "-i", str(input_path),
             "-vf", f"fps={fps},scale={out_w}:{out_h}:flags=fast_bilinear",
@@ -120,13 +114,13 @@ def convert_media(
 
         frames = sorted(f for f in os.listdir(tmpdir) if f.endswith(".jpg"))
         pcm_data = Path(tmp_pcm).read_bytes() if os.path.exists(tmp_pcm) else b""
- 
+
         bytes_per_frame_exact = (sample_rate * 2) / fps
         pcm_cursor = 0
         max_frame_bytes = 0
 
         out_mjp.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_mjp, "wb") as mjp_out: 
+        with open(out_mjp, "wb") as mjp_out:
             mjp_out.write(struct.pack("<4sHHHI", b"MJP2", out_w, out_h, fps, sample_rate))
 
             for idx, fname in enumerate(frames):
@@ -134,43 +128,48 @@ def convert_media(
                 j_size = len(jpeg_bytes)
                 max_frame_bytes = max(max_frame_bytes, j_size)
 
-                next_pcm_end = min(len(pcm_data), int(round((idx + 1) * bytes_per_frame_exact))) 
+                next_pcm_end = min(len(pcm_data), int(round((idx + 1) * bytes_per_frame_exact)))
                 next_pcm_end &= ~1
                 aud_slice = pcm_data[pcm_cursor:next_pcm_end]
                 pcm_cursor = next_pcm_end
                 a_size = len(aud_slice)
- 
+
                 mjp_out.write(struct.pack("<II", j_size, a_size))
                 mjp_out.write(jpeg_bytes)
                 if a_size > 0:
                     mjp_out.write(aud_slice)
 
-        print(f"Done! {out_mjp} | {out_w}x{out_h} @ {fps}fps | Frames: {len(frames)} | Max JPEG: {max_frame_bytes} B")
+        print(f"Done! {out_mjp.name} | {out_w}x{out_h} @ {fps}fps | Frames: {len(frames)} | Max JPEG: {max_frame_bytes} B")
 
 
 def main() -> None:
     script_dir = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Convert MP4 to single interleaved MJP2 file.")
-    parser.add_argument("input_mp4", nargs="?", default=None)
-    parser.add_argument("--out", default=None, help="Output path (default: <script_dir>/video.mjp)")
+    parser = argparse.ArgumentParser(description="Convert all MP4 files in folder to separate interleaved MJP2 files.")
+    parser.add_argument("input_mp4", nargs="?", default=None, help="Optional single MP4 file; omit to convert all MP4s in folder.")
+    parser.add_argument("--out-dir", default=None, help="Output directory (default: same folder as script)")
     parser.add_argument("--width", type=int, default=320, help="Video width (default: 320)")
     parser.add_argument("--fps", type=int, default=30, help="Target FPS (default: 30)")
     parser.add_argument("--quality", type=int, default=10, help="JPEG -q:v (default: 10)")
     parser.add_argument("--rate", type=int, default=22050, help="PCM sample rate (default: 22050)")
     args = parser.parse_args()
 
-    input_path = resolve_input_video(script_dir, args.input_mp4)
-    out_mjp = Path(args.out).resolve() if args.out else (script_dir / "video.mjp").resolve()
+    input_paths = resolve_input_videos(script_dir, args.input_mp4)
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else script_dir
 
-    convert_media(
-        input_path=input_path,
-        out_mjp=out_mjp,
-        script_dir=script_dir,
-        fixed_width=args.width,
-        fps=args.fps,
-        jpeg_q=args.quality,
-        sample_rate=args.rate,
-    )
+    print(f"Found {len(input_paths)} MP4 file(s) to convert...\n")
+    for idx, input_path in enumerate(input_paths, start=1):
+        out_mjp = (out_dir / f"{input_path.stem}.mjp").resolve()
+        print(f"[{idx}/{len(input_paths)}] Converting '{input_path.name}' -> '{out_mjp.name}'...")
+        convert_media(
+            input_path=input_path,
+            out_mjp=out_mjp,
+            script_dir=script_dir,
+            fixed_width=args.width,
+            fps=args.fps,
+            jpeg_q=args.quality,
+            sample_rate=args.rate,
+        )
+        print()
 
 
 if __name__ == "__main__":
