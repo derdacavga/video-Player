@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+FIXED_FPS = 25
 
 def find_executable(name: str, script_dir: Path) -> str | None:
     local_exe = script_dir / f"{name}.exe"
@@ -27,7 +28,6 @@ def find_executable(name: str, script_dir: Path) -> str | None:
         if p.is_file():
             return str(p)
     return None
-
 
 def get_video_dimensions(input_path: Path, script_dir: Path, ffmpeg_exe: str) -> tuple[int, int]:
     ffprobe_exe = find_executable("ffprobe", script_dir)
@@ -49,12 +49,10 @@ def get_video_dimensions(input_path: Path, script_dir: Path, ffmpeg_exe: str) ->
         raise RuntimeError(f"Could not detect dimensions for: {input_path}")
     return int(match.group(1)), int(match.group(2))
 
-
 def calc_scaled_height(src_w: int, src_h: int, fixed_w: int) -> int:
     scaled_h = round((src_h * fixed_w) / src_w)
     scaled_h = max(16, (scaled_h // 16) * 16)
     return scaled_h
-
 
 def resolve_input_videos(script_dir: Path, explicit_input: str | None) -> list[Path]:
     if explicit_input:
@@ -74,20 +72,19 @@ def resolve_input_videos(script_dir: Path, explicit_input: str | None) -> list[P
         raise FileNotFoundError(f"No .mp4 files found in script folder: {script_dir}")
     return mp4_files
 
-
 def convert_media(
     input_path: Path,
     out_mjp: Path,
     script_dir: Path,
     fixed_width: int = 320,
-    fps: int = 30,
-    jpeg_q: int = 10,
+    jpeg_q: int = 6,
     sample_rate: int = 22050,
 ) -> None:
     ffmpeg_exe = find_executable("ffmpeg", script_dir)
     if not ffmpeg_exe:
         raise FileNotFoundError("ffmpeg.exe not found.")
 
+    fps = FIXED_FPS
     src_w, src_h = get_video_dimensions(input_path, script_dir, ffmpeg_exe)
     out_w = (fixed_width // 16) * 16
     out_h = calc_scaled_height(src_w, src_h, out_w)
@@ -98,7 +95,8 @@ def convert_media(
 
         video_cmd = [
             ffmpeg_exe, "-y", "-i", str(input_path),
-            "-vf", f"fps={fps},scale={out_w}:{out_h}:flags=fast_bilinear",
+            "-vf", f"fps={fps},scale={out_w}:{out_h}:flags=lanczos",
+            "-fps_mode", "cfr",
             "-pix_fmt", "yuvj420p",
             "-q:v", str(jpeg_q),
             "-f", "image2", frame_pattern,
@@ -144,19 +142,18 @@ def convert_media(
 
 def main() -> None:
     script_dir = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Convert all MP4 files in folder to separate interleaved MJP2 files.")
+    parser = argparse.ArgumentParser(description="Convert all MP4 files in folder to fixed 25 FPS MJP2 files.")
     parser.add_argument("input_mp4", nargs="?", default=None, help="Optional single MP4 file; omit to convert all MP4s in folder.")
     parser.add_argument("--out-dir", default=None, help="Output directory (default: same folder as script)")
     parser.add_argument("--width", type=int, default=320, help="Video width (default: 320)")
-    parser.add_argument("--fps", type=int, default=30, help="Target FPS (default: 30)")
-    parser.add_argument("--quality", type=int, default=10, help="JPEG -q:v (default: 10)")
+    parser.add_argument("--quality", type=int, default=6, help="JPEG -q:v (default: 6)")
     parser.add_argument("--rate", type=int, default=22050, help="PCM sample rate (default: 22050)")
     args = parser.parse_args()
 
     input_paths = resolve_input_videos(script_dir, args.input_mp4)
     out_dir = Path(args.out_dir).resolve() if args.out_dir else script_dir
 
-    print(f"Found {len(input_paths)} MP4 file(s) to convert...\n")
+    print(f"Found {len(input_paths)} MP4 file(s) to convert at fixed {FIXED_FPS} FPS...\n")
     for idx, input_path in enumerate(input_paths, start=1):
         out_mjp = (out_dir / f"{input_path.stem}.mjp").resolve()
         print(f"[{idx}/{len(input_paths)}] Converting '{input_path.name}' -> '{out_mjp.name}'...")
@@ -165,12 +162,10 @@ def main() -> None:
             out_mjp=out_mjp,
             script_dir=script_dir,
             fixed_width=args.width,
-            fps=args.fps,
             jpeg_q=args.quality,
             sample_rate=args.rate,
         )
         print()
-
 
 if __name__ == "__main__":
     main()
