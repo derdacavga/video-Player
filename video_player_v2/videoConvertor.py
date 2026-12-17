@@ -72,6 +72,7 @@ def resolve_input_videos(script_dir: Path, explicit_input: str | None) -> list[P
         raise FileNotFoundError(f"No .mp4 files found in script folder: {script_dir}")
     return mp4_files
 
+
 def convert_media(
     input_path: Path,
     out_mjp: Path,
@@ -138,7 +139,6 @@ def convert_media(
                     mjp_out.write(aud_slice)
 
         print(f"Done! {out_mjp.name} | {out_w}x{out_h} @ {fps}fps | Frames: {len(frames)} | Max JPEG: {max_frame_bytes} B")
-
 
 def main() -> None:
     script_dir = Path(__file__).resolve().parent
