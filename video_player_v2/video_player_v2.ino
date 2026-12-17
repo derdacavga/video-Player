@@ -24,10 +24,12 @@
 
 #define BOOT_BTN_PIN 0
 
-static const size_t MAX_JPEG_BYTES = 131072;
-static const size_t MAX_AUDIO_PACKET = 32768;
+static const uint32_t FIXED_PLAYBACK_FPS = 25;
+static const size_t STREAM_BUF_BYTES = 1048576;
+static const size_t SD_READ_CHUNK_BYTES = 32768;
+static const size_t MAX_JPEG_BYTES = 98304;
+static const size_t MAX_AUDIO_PACKET = 16384;
 static const size_t AUDIO_RING_BYTES = 65536;
-static const size_t SD_CACHE_BYTES = 32768;
 
 static const int LCD_W = 320;
 static const int LCD_H = 240;
@@ -107,36 +109,107 @@ enum PlayerState {
 volatile PlayerState currentState = STATE_MENU;
 volatile bool playbackActive = false;
 volatile bool stopRequested = false;
-volatile bool readerStopped = true;
+volatile bool sdReaderStopped = true;
+volatile bool decoderStopped = true;
 volatile bool displayStopped = true;
 
-uint8_t *sdCache = nullptr;
-size_t sdCachePos = 0;
-size_t sdCacheLen = 0;
+uint8_t *streamBuf[2] = { nullptr, nullptr };
+volatile size_t streamBufLen[2] = { 0, 0 };
+volatile bool streamBufEof[2] = { false, false };
+QueueHandle_t emptyStreamQueue = nullptr;
+QueueHandle_t fullStreamQueue = nullptr;
 
-size_t bufferedRead(void *dst, size_t len) {
+int activeReadBufIdx = -1;
+size_t activeReadPos = 0;
+
+uint8_t *sdDmaBounce = nullptr;
+
+size_t streamRead(void *dst, size_t len) {
   uint8_t *out = (uint8_t *)dst;
   size_t totalRead = 0;
 
   while (totalRead < len) {
-    if (sdCachePos >= sdCacheLen) {
-      sdCacheLen = mediaFile.read(sdCache, SD_CACHE_BYTES);
-      sdCachePos = 0;
-      if (sdCacheLen == 0) break;
+    if (activeReadBufIdx < 0) {
+      while (playbackActive && !stopRequested) {
+        int nextIdx = -1;
+        if (xQueueReceive(fullStreamQueue, &nextIdx, pdMS_TO_TICKS(10)) == pdTRUE) {
+          activeReadBufIdx = nextIdx;
+          activeReadPos = 0;
+          break;
+        }
+      }
+      if (activeReadBufIdx < 0) break;
     }
-    size_t avail = sdCacheLen - sdCachePos;
+
+    size_t avail = streamBufLen[activeReadBufIdx] - activeReadPos;
+    if (avail == 0) {
+      bool wasEof = streamBufEof[activeReadBufIdx];
+      int doneIdx = activeReadBufIdx;
+      activeReadBufIdx = -1;
+      activeReadPos = 0;
+      streamBufLen[doneIdx] = 0;
+      streamBufEof[doneIdx] = false;
+      xQueueSend(emptyStreamQueue, &doneIdx, portMAX_DELAY);
+      if (wasEof) break;
+      continue;
+    }
+
     size_t chunk = min(avail, len - totalRead);
-    memcpy(out + totalRead, sdCache + sdCachePos, chunk);
-    sdCachePos += chunk;
+    memcpy(out + totalRead, streamBuf[activeReadBufIdx] + activeReadPos, chunk);
+    activeReadPos += chunk;
     totalRead += chunk;
   }
   return totalRead;
 }
 
-void bufferedRewind() {
-  mediaFile.seek(sizeof(Mjp2Header));
-  sdCachePos = 0;
-  sdCacheLen = 0;
+void streamSkip(size_t len) {
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    if (activeReadBufIdx < 0) {
+      while (playbackActive && !stopRequested) {
+        int nextIdx = -1;
+        if (xQueueReceive(fullStreamQueue, &nextIdx, pdMS_TO_TICKS(10)) == pdTRUE) {
+          activeReadBufIdx = nextIdx;
+          activeReadPos = 0;
+          break;
+        }
+      }
+      if (activeReadBufIdx < 0) break;
+    }
+
+    size_t avail = streamBufLen[activeReadBufIdx] - activeReadPos;
+    if (avail == 0) {
+      bool wasEof = streamBufEof[activeReadBufIdx];
+      int doneIdx = activeReadBufIdx;
+      activeReadBufIdx = -1;
+      activeReadPos = 0;
+      streamBufLen[doneIdx] = 0;
+      streamBufEof[doneIdx] = false;
+      xQueueSend(emptyStreamQueue, &doneIdx, portMAX_DELAY);
+      if (wasEof) break;
+      continue;
+    }
+
+    size_t step = min(avail, remaining);
+    activeReadPos += step;
+    remaining -= step;
+  }
+}
+
+void resetStreamBuffers() {
+  activeReadBufIdx = -1;
+  activeReadPos = 0;
+  streamBufLen[0] = 0;
+  streamBufLen[1] = 0;
+  streamBufEof[0] = false;
+  streamBufEof[1] = false;
+  xQueueReset(fullStreamQueue);
+  xQueueReset(emptyStreamQueue);
+  int idx0 = 0;
+  int idx1 = 1;
+  xQueueSend(emptyStreamQueue, &idx0, 0);
+  xQueueSend(emptyStreamQueue, &idx1, 0);
 }
 
 QueueHandle_t readyFrameQueue = nullptr;
@@ -144,8 +217,8 @@ QueueHandle_t freeFrameQueue = nullptr;
 
 uint16_t vidW = 0;
 uint16_t vidH = 0;
-uint32_t targetFps = 30;
-uint32_t framePeriodUs = 40000;
+uint32_t targetFps = FIXED_PLAYBACK_FPS;
+uint32_t framePeriodUs = 1000000UL / FIXED_PLAYBACK_FPS;
 uint32_t audioSampleRate = 22050;
 uint32_t activeI2sRate = 0;
 int drawXOffset = 0;
@@ -162,12 +235,7 @@ volatile size_t ringHead = 0;
 volatile size_t ringTail = 0;
 
 volatile uint64_t totalAudioBytesPlayed = 0;
-double bytesPerVideoFrame = 1470.0;
-
-volatile uint32_t statRendered = 0;
-volatile uint32_t statSdUs = 0;
-volatile uint32_t statDecUs = 0;
-volatile uint32_t statSpiUs = 0;
+double bytesPerVideoFrame = 1764.0;
 
 size_t ringAvailable() {
   size_t h = ringHead, t = ringTail;
@@ -239,7 +307,7 @@ static i2s_chan_handle_t txChan = nullptr;
 void setupOrUpdateI2S(uint32_t sampleRate) {
   if (!txChan) {
     i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chanCfg.dma_desc_num = 8;
+    chanCfg.dma_desc_num = 12;
     chanCfg.dma_frame_num = 512;
     chanCfg.auto_clear = true;
 
@@ -407,7 +475,7 @@ bool ensureFrameBuffers(size_t requiredBytes) {
   return true;
 }
 
-void resetQueues() {
+void resetFrameQueues() {
   xQueueReset(readyFrameQueue);
   xQueueReset(freeFrameQueue);
   int idx0 = 0, idx1 = 1;
@@ -422,12 +490,13 @@ void stopPlayback() {
   playbackActive = false;
 
   uint32_t waitStart = millis();
-  while ((!readerStopped || !displayStopped) && (millis() - waitStart < 500)) {
+  while ((!sdReaderStopped || !decoderStopped || !displayStopped) && (millis() - waitStart < 1000)) {
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 
   ringHead = 0;
   ringTail = 0;
+  totalAudioBytesPlayed = 0;
   if (txChan) {
     i2s_channel_disable(txChan);
     i2s_channel_enable(txChan);
@@ -437,7 +506,8 @@ void stopPlayback() {
     mediaFile.close();
   }
 
-  resetQueues();
+  resetStreamBuffers();
+  resetFrameQueues();
   stopRequested = false;
   currentState = STATE_MENU;
   drawMenu();
@@ -471,7 +541,7 @@ bool startVideoPlayback(int index) {
 
   vidW = hdr.width;
   vidH = hdr.height;
-  targetFps = hdr.fps > 0 ? hdr.fps : 25;
+  targetFps = hdr.fps > 0 ? hdr.fps : FIXED_PLAYBACK_FPS;
   framePeriodUs = 1000000UL / targetFps;
   audioSampleRate = hdr.sampleRate > 0 ? hdr.sampleRate : 22050;
 
@@ -489,21 +559,68 @@ bool startVideoPlayback(int index) {
     return false;
   }
 
-  sdCachePos = 0;
-  sdCacheLen = 0;
   ringHead = 0;
   ringTail = 0;
-  statRendered = 0;
-  statSdUs = statDecUs = statSpiUs = 0;
-  resetQueues();
+  resetStreamBuffers();
+  resetFrameQueues();
 
   setupOrUpdateI2S(audioSampleRate);
 
   tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(92, 110);
+  tft.print("Buffering...");
+
   stopRequested = false;
   currentState = STATE_PLAYING;
   playbackActive = true;
   return true;
+}
+
+void sdReaderTask(void *pvParameters) {
+  for (;;) {
+    if (!playbackActive || stopRequested) {
+      sdReaderStopped = true;
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+    sdReaderStopped = false;
+
+    int bufIdx = -1;
+    if (xQueueReceive(emptyStreamQueue, &bufIdx, pdMS_TO_TICKS(20)) != pdTRUE) {
+      continue;
+    }
+    if (!playbackActive || stopRequested) {
+      xQueueSend(emptyStreamQueue, &bufIdx, 0);
+      continue;
+    }
+
+    size_t filled = 0;
+    bool hitEof = false;
+
+    while (filled < STREAM_BUF_BYTES && playbackActive && !stopRequested) {
+      size_t toRead = min(SD_READ_CHUNK_BYTES, STREAM_BUF_BYTES - filled);
+      size_t got = mediaFile.read(sdDmaBounce, toRead);
+      if (got == 0) {
+        mediaFile.seek(sizeof(Mjp2Header));
+        hitEof = true;
+        break;
+      }
+      memcpy(streamBuf[bufIdx] + filled, sdDmaBounce, got);
+      filled += got;
+      vTaskDelay(1);
+    }
+
+    if (!playbackActive || stopRequested) {
+      xQueueSend(emptyStreamQueue, &bufIdx, 0);
+      continue;
+    }
+
+    streamBufLen[bufIdx] = filled;
+    streamBufEof[bufIdx] = hitEof;
+    xQueueSend(fullStreamQueue, &bufIdx, portMAX_DELAY);
+  }
 }
 
 void audioTask(void *pvParameters) {
@@ -525,17 +642,17 @@ void audioTask(void *pvParameters) {
   }
 }
 
-void readerDecodeTask(void *pvParameters) {
+void decoderTask(void *pvParameters) {
   uint32_t videoFrameIdx = 0;
 
   for (;;) {
     if (!playbackActive || stopRequested) {
-      readerStopped = true;
+      decoderStopped = true;
       videoFrameIdx = 0;
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
-    readerStopped = false;
+    decoderStopped = false;
 
     while (ringFree() < MAX_AUDIO_PACKET && playbackActive && !stopRequested) {
       vTaskDelay(pdMS_TO_TICKS(2));
@@ -543,8 +660,7 @@ void readerDecodeTask(void *pvParameters) {
     if (!playbackActive || stopRequested) continue;
 
     uint32_t pktHdr[2] = { 0, 0 };
-    if (bufferedRead(pktHdr, sizeof(pktHdr)) != sizeof(pktHdr) || pktHdr[0] == 0 || pktHdr[0] > MAX_JPEG_BYTES || pktHdr[1] > MAX_AUDIO_PACKET) {
-      bufferedRewind();
+    if (streamRead(pktHdr, sizeof(pktHdr)) != sizeof(pktHdr) || pktHdr[0] == 0 || pktHdr[0] > MAX_JPEG_BYTES || pktHdr[1] > MAX_AUDIO_PACKET) {
       ringHead = ringTail = 0;
       totalAudioBytesPlayed = 0;
       videoFrameIdx = 0;
@@ -552,20 +668,15 @@ void readerDecodeTask(void *pvParameters) {
     }
 
     uint32_t expectedFrame = (uint32_t)(totalAudioBytesPlayed / bytesPerVideoFrame);
-    bool skipFrame = (videoFrameIdx + 1 < expectedFrame);
+    bool skipFrame = (videoFrameIdx + 2 < expectedFrame);
 
     if (skipFrame) {
-      uint32_t rem = pktHdr[0];
-      uint8_t discard[512];
-      while (rem > 0) {
-        size_t chunk = min((size_t)rem, sizeof(discard));
-        if (bufferedRead(discard, chunk) != chunk) break;
-        rem -= chunk;
-      }
-      if (pktHdr[1] > 0 && bufferedRead(audioReadBuf, pktHdr[1]) == pktHdr[1]) {
+      streamSkip(pktHdr[0]);
+      if (pktHdr[1] > 0 && streamRead(audioReadBuf, pktHdr[1]) == pktHdr[1]) {
         ringPush(audioReadBuf, pktHdr[1]);
       }
       videoFrameIdx++;
+      vTaskDelay(1);
       continue;
     }
 
@@ -578,8 +689,7 @@ void readerDecodeTask(void *pvParameters) {
       continue;
     }
 
-    if (bufferedRead(mjpegBuf, pktHdr[0]) != pktHdr[0]) {
-      bufferedRewind();
+    if (streamRead(mjpegBuf, pktHdr[0]) != pktHdr[0]) {
       ringHead = ringTail = 0;
       totalAudioBytesPlayed = 0;
       videoFrameIdx = 0;
@@ -587,7 +697,7 @@ void readerDecodeTask(void *pvParameters) {
       continue;
     }
 
-    if (pktHdr[1] > 0 && bufferedRead(audioReadBuf, pktHdr[1]) == pktHdr[1]) {
+    if (pktHdr[1] > 0 && streamRead(audioReadBuf, pktHdr[1]) == pktHdr[1]) {
       ringPush(audioReadBuf, pktHdr[1]);
     }
 
@@ -600,12 +710,11 @@ void readerDecodeTask(void *pvParameters) {
     } else {
       xQueueSend(freeFrameQueue, &bufIdx, 0);
     }
+    vTaskDelay(1);
   }
 }
 
 void displayTask(void *pvParameters) {
-  uint32_t lastReportMs = millis();
-
   for (;;) {
     if (!playbackActive || stopRequested) {
       displayStopped = true;
@@ -620,8 +729,6 @@ void displayTask(void *pvParameters) {
         xQueueSend(freeFrameQueue, &bufIdx, 0);
         continue;
       }
-
-      uint32_t frameStart = micros();
 
       int targetW = min((int)vidW, LCD_W);
       int srcY = 0;
@@ -719,17 +826,25 @@ void setup() {
     while (true) delay(1000);
   }
 
-  sdCache = (uint8_t *)heap_caps_malloc(SD_CACHE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  if (!sdCache) sdCache = (uint8_t *)ps_malloc(SD_CACHE_BYTES);
+  streamBuf[0] = (uint8_t *)heap_caps_malloc(STREAM_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  streamBuf[1] = (uint8_t *)heap_caps_malloc(STREAM_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  sdDmaBounce = (uint8_t *)heap_caps_malloc(SD_READ_CHUNK_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
-  mjpegBuf = (uint8_t *)ps_malloc(MAX_JPEG_BYTES);
-  audioReadBuf = (uint8_t *)ps_malloc(MAX_AUDIO_PACKET);
-  audioRing = (uint8_t *)ps_malloc(AUDIO_RING_BYTES);
+  mjpegBuf = (uint8_t *)heap_caps_malloc(MAX_JPEG_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!mjpegBuf) mjpegBuf = (uint8_t *)ps_malloc(MAX_JPEG_BYTES);
 
+  audioReadBuf = (uint8_t *)heap_caps_malloc(MAX_AUDIO_PACKET, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!audioReadBuf) audioReadBuf = (uint8_t *)ps_malloc(MAX_AUDIO_PACKET);
+
+  audioRing = (uint8_t *)heap_caps_malloc(AUDIO_RING_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!audioRing) audioRing = (uint8_t *)ps_malloc(AUDIO_RING_BYTES);
+
+  emptyStreamQueue = xQueueCreate(2, sizeof(int));
+  fullStreamQueue = xQueueCreate(2, sizeof(int));
   readyFrameQueue = xQueueCreate(2, sizeof(int));
   freeFrameQueue = xQueueCreate(2, sizeof(int));
 
-  if (!sdCache || !mjpegBuf || !audioReadBuf || !audioRing || !readyFrameQueue || !freeFrameQueue) {
+  if (!streamBuf[0] || !streamBuf[1] || !sdDmaBounce || !mjpegBuf || !audioReadBuf || !audioRing || !emptyStreamQueue || !fullStreamQueue || !readyFrameQueue || !freeFrameQueue) {
     Serial.println("Buffer/Queue allocation failed!");
     while (true) delay(1000);
   }
@@ -737,8 +852,9 @@ void setup() {
   scanVideosOnSD();
   drawMenu();
 
+  xTaskCreatePinnedToCore(sdReaderTask, "SdReaderTask", 8192, nullptr, 1, nullptr, 1);
   xTaskCreatePinnedToCore(audioTask, "AudioTask", 8192, nullptr, 3, nullptr, 0);
-  xTaskCreatePinnedToCore(readerDecodeTask, "ReaderDecode", 16384, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(decoderTask, "DecoderTask", 16384, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(displayTask, "DisplayTask", 8192, nullptr, 2, nullptr, 1);
 }
 
