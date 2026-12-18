@@ -6,6 +6,10 @@ A fully functional Video Player built using an **ESP32-S3**, an **ST7789 TFT Dis
 [![Project Review](https://img.youtube.com/vi/KY-JUYIUP1Y/0.jpg)](https://youtu.be/KY-JUYIUP1Y)
 ---
 
+## 📺 Video Player v2
+[![Project Review](https://img.youtube.com/vi/URFFfl8SuHA/0.jpg)](https://youtu.be/URFFfl8SuHA)
+---
+
 ## 🛠️ Hardware Checklist
 
 To build this project, you will need the following components:
