@@ -72,7 +72,6 @@ def resolve_input_videos(script_dir: Path, explicit_input: str | None) -> list[P
         raise FileNotFoundError(f"No .mp4 files found in script folder: {script_dir}")
     return mp4_files
 
-
 def convert_media(
     input_path: Path,
     out_mjp: Path,
