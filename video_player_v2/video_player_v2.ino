@@ -93,7 +93,7 @@ public:
 };
 
 LGFX tft;
-SPIClass sdSpi(FSPI);
+SPIClass sdSpi(HSPI);
 File mediaFile;
 
 std::vector<String> videoList;
