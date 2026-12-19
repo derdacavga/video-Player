@@ -1,8 +1,8 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <SD.h>
-#include <LovyanGFX.hpp> //v1.3.1
-#include <TJpg_Decoder.h> //v1.1.0
+#include <LovyanGFX.hpp>
+#include <TJpg_Decoder.h>
 #include <driver/i2s_std.h>
 #include <esp_heap_caps.h>
 #include <vector>
@@ -307,7 +307,7 @@ static i2s_chan_handle_t txChan = nullptr;
 void setupOrUpdateI2S(uint32_t sampleRate) {
   if (!txChan) {
     i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chanCfg.dma_desc_num = 12;
+    chanCfg.dma_desc_num = 6;
     chanCfg.dma_frame_num = 512;
     chanCfg.auto_clear = true;
 
@@ -659,15 +659,22 @@ void decoderTask(void *pvParameters) {
     }
     if (!playbackActive || stopRequested) continue;
 
+    uint32_t expectedFrame = (uint32_t)(totalAudioBytesPlayed / bytesPerVideoFrame);
+
+    if (videoFrameIdx > expectedFrame + 1) {
+      vTaskDelay(1);
+      continue;
+    }
+
     uint32_t pktHdr[2] = { 0, 0 };
     if (streamRead(pktHdr, sizeof(pktHdr)) != sizeof(pktHdr) || pktHdr[0] == 0 || pktHdr[0] > MAX_JPEG_BYTES || pktHdr[1] > MAX_AUDIO_PACKET) {
       ringHead = ringTail = 0;
       totalAudioBytesPlayed = 0;
       videoFrameIdx = 0;
+      vTaskDelay(1);
       continue;
     }
 
-    uint32_t expectedFrame = (uint32_t)(totalAudioBytesPlayed / bytesPerVideoFrame);
     bool skipFrame = (videoFrameIdx + 2 < expectedFrame);
 
     if (skipFrame) {
@@ -694,6 +701,7 @@ void decoderTask(void *pvParameters) {
       totalAudioBytesPlayed = 0;
       videoFrameIdx = 0;
       xQueueSend(freeFrameQueue, &bufIdx, 0);
+      vTaskDelay(1);
       continue;
     }
 
